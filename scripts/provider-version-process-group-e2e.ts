@@ -117,7 +117,7 @@ interface CaseReport {
   usedFallback?: boolean;
   bothRunning?: boolean;
   quitCompleted?: boolean;
-  elapsedMs?: number;
+  elapsedMs?: number | undefined;
   version?: string | null;
   state?: string;
   message?: string | null;
