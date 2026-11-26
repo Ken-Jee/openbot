@@ -13,6 +13,11 @@ import { NO_PROVIDER_CREDENTIALS, requireProviderDriver } from "../src/backend/p
 
 const OUT = resolve(import.meta.dirname, "../.openbot-build/codex-login-path-e2e");
 const ROOT_VARIABLE = "OPENBOT_CODEX_LOGIN_PATH_E2E_ROOT";
+const PROCESS_GROUP_SCRIPT = resolve(import.meta.dirname, "provider-version-process-group-e2e.ts");
+const PROCESS_GROUP_REPORT = resolve(
+  import.meta.dirname,
+  "../.openbot-build/provider-version-process-group-e2e/report.json",
+);
 
 if (process.env[ROOT_VARIABLE] === undefined) {
   const root = await mkdtemp(join(tmpdir(), "openbot-codex-login-path-e2e-"));
@@ -42,6 +47,7 @@ interface Report {
     loginPath?: { executable: string; version: string; sessionPath: string };
     fallbackFolder?: { executable: string; sessionPath: string };
     statusMessages?: { managed: Status; system: Status; missing: Status };
+    processGroup?: { passed: boolean; cases: { mode: string; passed: boolean }[] };
   };
   error?: string;
 }
@@ -141,6 +147,15 @@ try {
   const missing = await failure({ systemCandidates: [], bundledExecutable: null });
   assert.deepEqual(missing, { state: "error", version: null, message: sourceText("error.provider.codexMissing") });
   report.cases.statusMessages = { managed, system, missing };
+
+  if (process.platform === "linux") {
+    await rm(PROCESS_GROUP_REPORT, { force: true });
+    const versionChecks = spawnSync(process.execPath, [PROCESS_GROUP_SCRIPT], {
+      stdio: ["ignore", "ignore", "inherit"],
+    });
+    report.cases.processGroup = JSON.parse(await readFile(PROCESS_GROUP_REPORT, "utf8"));
+    assert.equal(versionChecks.status, 0, "Linux version checks end their process group after exit, timeout and quit.");
+  }
   passed = true;
 } catch (error) {
   report.error = error instanceof Error ? error.message : String(error);

@@ -13,6 +13,7 @@ import { Deferred, Effect, Fiber, Option, Result, type Scope } from "effect";
 import { providerCheckTimeoutMs } from "./disk-restore";
 import type { SignInRegion } from "./kimi-region";
 import { type ProviderClientOperationError, providerCall, providerFailure } from "./provider-client-effects";
+import { TimeoutError } from "./with-timeout";
 
 export { compareReleases, isVersion, olderVersion } from "@openbot/contracts/cli-version";
 
@@ -1407,6 +1408,7 @@ export function cliSpawnTarget(
 const CLI_VERSION_TIMEOUT_MS = 10_000;
 const ANTIGRAVITY_VERSION_TIMEOUT_MS = 90_000;
 const SLOW_CLI_VERSION_TIMEOUT_MS = 120_000;
+const CLI_VERSION_MAX_OUTPUT_BYTES = 64 * 1024;
 const slowVersionReads = new Set<string>();
 const keptWindowsVersionReads = new Map<string, { stdout: string; readAt: number }>();
 
@@ -1433,6 +1435,95 @@ function keepWindowsVersionRead(key: string, stdout: string): void {
   keptWindowsVersionReads.set(key, { stdout, readAt: now });
 }
 
+const LINUX_CLI_VERSION_SUPERVISOR = String.raw`set +m
+(
+  status=0
+  "$@" </dev/null 3>&- || status=$?
+  printf '%s\n' "$status" >&3
+) &
+exec 1>&- 2>&- 3>&-
+IFS= read -r stop || :
+kill -KILL 0`;
+
+function execLinuxCliVersion(
+  executable: string,
+  args: readonly string[],
+  { env, signal, timeout }: { env: NodeJS.ProcessEnv; signal: AbortSignal; timeout: number },
+): Promise<{ stdout: string }> {
+  return new Promise((resolve, reject) => {
+    const child = spawn("/bin/sh", ["-c", LINUX_CLI_VERSION_SUPERVISOR, "openbot-version", executable, ...args], {
+      detached: true,
+      env,
+      stdio: ["pipe", "pipe", "pipe", "pipe"],
+    });
+    let failChild: (error: Error) => void = reject;
+    child.once("error", (error) => failChild(error));
+    const { stdin: control, stdout: output, stderr } = child;
+    const status = child.stdio?.[3];
+    if (!control || !output || !stderr || !status) {
+      for (const stream of [control, status, output, stderr]) stream?.destroy();
+      reject(new Error("The CLI version supervisor could not open its pipes."));
+      return;
+    }
+    const stdout: Buffer[] = [];
+    let exitCode: number | undefined;
+    let statusText = "";
+    let openOutputStreams = 2;
+    let finished = false;
+    const finish = (error?: Error) => {
+      if (finished) return;
+      finished = true;
+      clearTimeout(timer);
+      signal.removeEventListener("abort", abort);
+      control.destroy();
+      status.destroy();
+      output.destroy();
+      stderr.destroy();
+      if (error) reject(error);
+      else resolve({ stdout: Buffer.concat(stdout).toString("utf8") });
+    };
+    const finishWhenRead = () => {
+      if (exitCode === 0 && openOutputStreams === 0) finish();
+    };
+    const abort = () => finish(new Error("The CLI version check was interrupted."));
+    const timer = setTimeout(
+      () => finish(exitCode === 0 ? undefined : new TimeoutError("The CLI version check timed out.")),
+      timeout,
+    );
+    status.on("data", (chunk: Buffer) => {
+      statusText += chunk.toString("ascii");
+    });
+    status.once("end", () => {
+      if (!/^\d{1,3}\n$/u.test(statusText)) {
+        finish(new Error("The CLI version supervisor did not report a status."));
+        return;
+      }
+      exitCode = Number(statusText);
+      if (exitCode !== 0) finish(Object.assign(new Error("The CLI version command failed."), { code: exitCode }));
+      else finishWhenRead();
+    });
+    for (const stream of [output, stderr]) {
+      let bytes = 0;
+      stream.on("data", (chunk: Buffer) => {
+        bytes += chunk.length;
+        if (bytes > CLI_VERSION_MAX_OUTPUT_BYTES) finish(new Error("The CLI version command printed too much output."));
+        else if (stream === output) stdout.push(chunk);
+      });
+      stream.once("end", () => {
+        openOutputStreams -= 1;
+        finishWhenRead();
+      });
+    }
+    for (const stream of [control, status, output, stderr]) stream.on("error", finish);
+    failChild = finish;
+    child.once("exit", (code, signal) => {
+      finish(Object.assign(new Error("The CLI version supervisor exited."), { code, signal }));
+    });
+    if (signal.aborted) abort();
+    else signal.addEventListener("abort", abort, { once: true });
+  });
+}
+
 const readCliVersion = Effect.fn("Cli.readVersion")(function* (
   { executable: candidate, source }: { executable: string; source: "system" | "managed" },
   provider: AgentProviderId,
@@ -1448,32 +1539,31 @@ const readCliVersion = Effect.fn("Cli.readVersion")(function* (
   const firstTimeout = provider === "antigravity" ? ANTIGRAVITY_VERSION_TIMEOUT_MS : CLI_VERSION_TIMEOUT_MS;
   const timeout = providerCheckTimeoutMs(slow ? SLOW_CLI_VERSION_TIMEOUT_MS : firstTimeout);
   const providerEnv = VERSION_READ_ENV[provider] ?? {};
+  const execVersion = process.platform === "linux" ? execLinuxCliVersion : execFileAsync;
   const output = yield* Effect.tryPromise({
-    try: (signal) =>
-      target
+    try: (signal) => {
+      const options = {
+        signal,
+        timeout,
+        maxBuffer: CLI_VERSION_MAX_OUTPUT_BYTES,
+        windowsHide: process.platform === "win32",
+      };
+      return target
         ? execFileAsync(
             process.env.ComSpec?.trim() || "cmd.exe",
             ["/d", "/s", "/c", `""${candidate.replaceAll("%", "%%")}" ${args.join(" ")}"`],
-            {
-              signal,
-              timeout,
-              maxBuffer: 64 * 1024,
-              env: { ...process.env, ...providerEnv },
-              windowsHide: true,
-              windowsVerbatimArguments: true,
-            },
+            { ...options, env: { ...process.env, ...providerEnv }, windowsHide: true, windowsVerbatimArguments: true },
           )
-        : execFileAsync(candidate, [...args], {
-            signal,
-            timeout,
-            maxBuffer: 64 * 1024,
-            windowsHide: process.platform === "win32",
+        : execVersion(candidate, [...args], {
+            ...options,
             env: { ...process.env, ...providerEnv, ...cliPathEnvironment(launch) },
-          }),
+          });
+    },
     catch: providerFailure,
   }).pipe(
     Effect.mapError((failure) => {
-      if (!(isDynamicRecord(failure.cause) && failure.cause.killed === true)) return failure;
+      const cause = failure.cause;
+      if (!(cause instanceof TimeoutError || (isDynamicRecord(cause) && cause.killed === true))) return failure;
       if (slow) slowVersionReads.delete(candidate);
       else slowVersionReads.add(candidate);
       return providerFailure(

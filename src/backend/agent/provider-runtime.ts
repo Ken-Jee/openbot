@@ -777,12 +777,17 @@ export class ProviderRuntime implements ProviderPort {
       }
       const driver = requireProviderDriver(provider);
       const cliProvider = driver.cliProvider ?? provider;
-      const { cli, passedOver } = yield* chooseInstalledFirst(
+      const resolve = chooseInstalledFirst(
         (input) => driver.resolveCli(input),
         this.#bundledExecutables[cliProvider],
         preferInstalled,
         this.#installedChosen.has(cliProvider) || this.#installedFallback.has(cliProvider),
         this.#scope,
+      );
+      const { cli, passedOver } = yield* (
+        process.platform === "linux" && this.#scope.state._tag !== "Closed"
+          ? Effect.acquireUseRelease(Effect.forkIn(resolve, this.#scope), Fiber.join, Fiber.interrupt)
+          : resolve
       ).pipe(toProviderOperationFailed);
       this.#cliSources.set(provider, cli);
       if (passedOver) this.#passedOverClis.set(provider, passedOver);
